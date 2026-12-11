@@ -1,0 +1,97 @@
+name: Build Autoboot Kiosk ISO
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-iso:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout your HTML files
+        uses: actions/checkout@v4
+
+      - name: Install ISO packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xorriso squashfs-tools grub-pc-bin grub-efi-amd64-bin mtools wget
+
+      - name: Build Alpine Autoboot Xorg + Chromium ISO
+        run: |
+          mkdir -p work/iso/boot/grub work/rootfs
+          
+          # Download Alpine Mini RootFS
+          wget -q https://alpinelinux.org
+          sudo tar -xzf alpine-minirootfs-3.20.3-x86_64.tar.gz -C work/rootfs
+          
+          # Setup APK repositories and DNS
+          echo "https://alpinelinux.org" | sudo tee work/rootfs/etc/apk/repositories
+          echo "https://alpinelinux.org" | sudo tee -a work/rootfs/etc/apk/repositories
+          sudo cp /etc/resolv.conf work/rootfs/etc/resolv.conf
+          
+          # Copy your HTML project into the OS
+          sudo mkdir -p work/rootfs/var/www/kiosk
+          sudo cp -r *.html *.css *.js assets images work/rootfs/var/www/kiosk/ 2>/dev/null || true
+          
+          # Install Kernel, Live Boot tools, Xorg, Openbox, and Chromium
+          sudo chroot work/rootfs /bin/sh -c "
+            apk update && \
+            apk add --no-cache linux-lts alpine-base mkinitfs squashfs-tools openrc util-linux xorg-server xf86-video-vesa xf86-input-libinput eudev openbox chromium python3 && \
+            rc-update add devfs sysinit && \
+            rc-update add dmesg sysinit && \
+            rc-update add mdev sysinit && \
+            rc-update add udev sysinit && \
+            rc-update add udev-trigger sysinit && \
+            rc-update add local default
+          "
+
+          # Configure initramfs to support live ISO SquashFS booting
+          echo 'features="ata base cdrom ext4 keymap kms mmc nvme raid scsi squashfs usb virtio loop"' | sudo tee work/rootfs/etc/mkinitfs/mkinitfs.conf
+          KVER=$(ls work/rootfs/lib/modules)
+          sudo chroot work/rootfs mkinitfs -c /etc/mkinitfs/mkinitfs.conf $KVER
+
+          # Enable automatic root login on tty1 (bypasses login prompt)
+          sudo sed -i 's|^tty1::respawn:/sbin/getty 38400 tty1|tty1::respawn:/sbin/agetty --autologin root --noclear tty1 38400 linux|' work/rootfs/etc/inittab
+
+          # Create Kiosk Autostart Script (Runs immediately on boot)
+          sudo mkdir -p work/rootfs/etc/local.d
+          cat << 'EOF' | sudo tee work/rootfs/etc/local.d/kiosk.start
+          #!/bin/sh
+          # Start offline local server
+          python3 -m http.server 8080 --directory /var/www/kiosk &
+          sleep 1
+          # Launch Xorg and Openbox in background
+          startx /usr/bin/openbox-session -- :0 vt1 &
+          sleep 2
+          # Launch Chromium in fullscreen kiosk mode
+          DISPLAY=:0 chromium-browser --no-sandbox --kiosk --no-first-run --disable-infobars --disable-session-crashed-bubble http://localhost:8080/index.html &
+          EOF
+          sudo chmod +x work/rootfs/etc/local.d/kiosk.start
+
+          # Extract kernel & live-boot initramfs
+          sudo cp work/rootfs/boot/vmlinuz-lts work/iso/boot/vmlinuz
+          sudo cp work/rootfs/boot/initramfs-lts work/iso/boot/initramfs
+          
+          # Pack rootfs into compressed SquashFS
+          sudo rm -rf work/rootfs/boot/*
+          sudo mksquashfs work/rootfs work/iso/boot/rootfs.squashfs -comp xz
+
+          # Configure Zero-Delay Autoboot GRUB
+          cat << 'EOF' > work/iso/boot/grub/grub.cfg
+          set timeout=0
+          set default=0
+          menuentry "Offline Kiosk OS" {
+              linux /boot/vmlinuz quiet root=/dev/ram0 alpine_dev=cdrom:iso9660 modules=loop,squashfs,sd-mod,usb-storage
+              initrd /boot/initramfs
+          }
+          EOF
+
+          # Generate Bootable ISO
+          grub-mkrescue -o kiosk-os.iso work/iso
+
+      - name: Upload Bootable ISO
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-kiosk-iso
+          path: kiosk-os.iso

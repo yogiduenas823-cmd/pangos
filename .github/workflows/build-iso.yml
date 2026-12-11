@@ -18,74 +18,91 @@ jobs:
           sudo apt-get install -y xorriso squashfs-tools grub-pc-bin grub-efi-amd64-bin mtools wget
 
       - name: Build Alpine Autoboot Xorg + Chromium ISO
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p work/iso/boot/grub work/rootfs
-          
+
           # Download Alpine Mini RootFS
-          wget -q https://alpinelinux.org
-          sudo tar -xzf alpine-minirootfs-3.20.3-x86_64.tar.gz -C work/rootfs
-          
+          ALPINE_VERSION=3.20.3
+          wget -q "https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-minirootfs-${ALPINE_VERSION}-x86_64.tar.gz" -O alpine-minirootfs.tar.gz
+          sudo tar -xzf alpine-minirootfs.tar.gz -C work/rootfs
+
           # Setup APK repositories and DNS
-          echo "https://alpinelinux.org" | sudo tee work/rootfs/etc/apk/repositories
-          echo "https://alpinelinux.org" | sudo tee -a work/rootfs/etc/apk/repositories
+          sudo mkdir -p work/rootfs/etc/apk
+          cat << 'EOF_REPOS' | sudo tee work/rootfs/etc/apk/repositories >/dev/null
+          https://dl-cdn.alpinelinux.org/alpine/v3.20/main
+          https://dl-cdn.alpinelinux.org/alpine/v3.20/community
+          EOF_REPOS
           sudo cp /etc/resolv.conf work/rootfs/etc/resolv.conf
-          
-          # Copy your HTML project into the OS
+
+          # Copy the complete HTML project into the OS
           sudo mkdir -p work/rootfs/var/www/kiosk
-          sudo cp -r *.html *.css *.js assets images work/rootfs/var/www/kiosk/ 2>/dev/null || true
-          
+          tar --exclude=.git --exclude=work -cf - . | sudo tar -xf - -C work/rootfs/var/www/kiosk
+
           # Install Kernel, Live Boot tools, Xorg, Openbox, and Chromium
-          sudo chroot work/rootfs /bin/sh -c "
+          sudo mount -t proc proc work/rootfs/proc 2>/dev/null || true
+          sudo mount --rbind /dev work/rootfs/dev 2>/dev/null || true
+          sudo mount --rbind /sys work/rootfs/sys 2>/dev/null || true
+          sudo chroot work/rootfs /bin/sh -c '
             apk update && \
-            apk add --no-cache linux-lts alpine-base mkinitfs squashfs-tools openrc util-linux xorg-server xf86-video-vesa xf86-input-libinput eudev openbox chromium python3 && \
+            apk add --no-cache linux-lts alpine-base mkinitfs squashfs-tools openrc util-linux xorg-server xf86-video-vesa xf86-input-libinput eudev openbox chromium python3 dbus && \
             rc-update add devfs sysinit && \
             rc-update add dmesg sysinit && \
             rc-update add mdev sysinit && \
             rc-update add udev sysinit && \
             rc-update add udev-trigger sysinit && \
+            rc-update add dbus default && \
             rc-update add local default
-          "
+          '
+          sudo umount -R work/rootfs/sys 2>/dev/null || true
+          sudo umount -R work/rootfs/dev 2>/dev/null || true
+          sudo umount work/rootfs/proc 2>/dev/null || true
 
           # Configure initramfs to support live ISO SquashFS booting
-          echo 'features="ata base cdrom ext4 keymap kms mmc nvme raid scsi squashfs usb virtio loop"' | sudo tee work/rootfs/etc/mkinitfs/mkinitfs.conf
-          KVER=$(ls work/rootfs/lib/modules)
-          sudo chroot work/rootfs mkinitfs -c /etc/mkinitfs/mkinitfs.conf $KVER
+          echo 'features="ata base cdrom ext4 keymap kms mmc nvme raid scsi squashfs usb virtio loop"' | sudo tee work/rootfs/etc/mkinitfs/mkinitfs.conf >/dev/null
+          KVER=$(sudo find work/rootfs/lib/modules -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | head -n 1)
+          test -n "$KVER"
+          sudo chroot work/rootfs mkinitfs -c /etc/mkinitfs/mkinitfs.conf "$KVER"
 
           # Enable automatic root login on tty1 (bypasses login prompt)
-          sudo sed -i 's|^tty1::respawn:/sbin/getty 38400 tty1|tty1::respawn:/sbin/agetty --autologin root --noclear tty1 38400 linux|' work/rootfs/etc/inittab
+          sudo sed -i 's|^tty1::respawn:/sbin/getty.*|tty1::respawn:/sbin/agetty --autologin root --noclear 38400 tty1 linux|' work/rootfs/etc/inittab
 
-          # Create Kiosk Autostart Script (Runs immediately on boot)
+          # Create Kiosk Autostart Script (runs after local services start)
           sudo mkdir -p work/rootfs/etc/local.d
-          cat << 'EOF' | sudo tee work/rootfs/etc/local.d/kiosk.start
+          cat << 'EOF_KIOSK' | sudo tee work/rootfs/etc/local.d/kiosk.start >/dev/null
           #!/bin/sh
-          # Start offline local server
-          python3 -m http.server 8080 --directory /var/www/kiosk &
-          sleep 1
-          # Launch Xorg and Openbox in background
-          startx /usr/bin/openbox-session -- :0 vt1 &
-          sleep 2
-          # Launch Chromium in fullscreen kiosk mode
-          DISPLAY=:0 chromium-browser --no-sandbox --kiosk --no-first-run --disable-infobars --disable-session-crashed-bubble http://localhost:8080/index.html &
-          EOF
+          python3 -m http.server 8080 --directory /var/www/kiosk >/var/log/kiosk-http.log 2>&1 &
+
+          export DISPLAY=:0
+          startx /usr/bin/openbox-session -- :0 vt1 >/var/log/kiosk-xorg.log 2>&1 &
+
+          for i in $(seq 1 20); do
+              DISPLAY=:0 xdpyinfo >/dev/null 2>&1 && break
+              sleep 1
+          done
+
+          chromium --no-sandbox --kiosk --no-first-run --disable-infobars --disable-session-crashed-bubble --disable-dev-shm-usage --user-data-dir=/tmp/chromium http://localhost:8080/index.html >/var/log/kiosk-chromium.log 2>&1 &
+          EOF_KIOSK
           sudo chmod +x work/rootfs/etc/local.d/kiosk.start
 
-          # Extract kernel & live-boot initramfs
-          sudo cp work/rootfs/boot/vmlinuz-lts work/iso/boot/vmlinuz
-          sudo cp work/rootfs/boot/initramfs-lts work/iso/boot/initramfs
-          
+          # Extract kernel and initramfs
+          sudo cp "work/rootfs/boot/vmlinuz-lts" work/iso/boot/vmlinuz
+          sudo cp "work/rootfs/boot/initramfs-lts" work/iso/boot/initramfs
+
           # Pack rootfs into compressed SquashFS
           sudo rm -rf work/rootfs/boot/*
-          sudo mksquashfs work/rootfs work/iso/boot/rootfs.squashfs -comp xz
+          sudo mksquashfs work/rootfs work/iso/boot/rootfs.squashfs -comp xz -b 1M -processors 1
 
           # Configure Zero-Delay Autoboot GRUB
-          cat << 'EOF' > work/iso/boot/grub/grub.cfg
+          cat << 'EOF_GRUB' > work/iso/boot/grub/grub.cfg
           set timeout=0
           set default=0
           menuentry "Offline Kiosk OS" {
               linux /boot/vmlinuz quiet root=/dev/ram0 alpine_dev=cdrom:iso9660 modules=loop,squashfs,sd-mod,usb-storage
               initrd /boot/initramfs
           }
-          EOF
+          EOF_GRUB
 
           # Generate Bootable ISO
           grub-mkrescue -o kiosk-os.iso work/iso
